@@ -6,7 +6,7 @@ permissions:
   contents: read
 jobs:
   simulator:
-    runs-on: macos-15-intel
+    runs-on: macos-latest
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v6
@@ -18,25 +18,26 @@ jobs:
       - name: Build baseline and proposed code with common dependencies
         run: |
           set -euo pipefail
-          sudo xcode-select -s /Applications/Xcode_16.4.app/Contents/Developer
+          sudo xcode-select -s /Applications/Xcode_26.4.1.app/Contents/Developer
           xcodebuild -version
           npm install --no-audit --no-fund
           cp -R build/lib build/baseline
-          git fetch --no-tags --depth=1 https://github.com/KazuCocoa/appium-xcuitest-driver.git 7fed5fadb16a7538a22d5551ce43e5f19a571e4d
-          git checkout FETCH_HEAD -- lib/commands/wda/startup.ts lib/commands/wda/same-wda-bundle.ts
+          git fetch --no-tags --depth=1 https://github.com/KazuCocoa/appium-xcuitest-driver.git c93a5199725262cfeda211f66c0bfe6ceb3622b5
+          git checkout FETCH_HEAD -- lib/commands/wda/startup.ts lib/commands/wda/same-wda-bundle.ts test/unit/commands/wda-preinstalled.spec.ts
           npm run build
+          node --experimental-test-module-mocks --test --test-force-exit build/test/unit/commands/wda-preinstalled.spec.js
           node scripts/download-wda.mjs --platform=ios --outdir="$RUNNER_TEMP/wda" --kind=sim
       - uses: ./.github/actions/simulator-startup
         id: boot
         with:
           platform: iOS
-          model: iPhone 16
-          version: '18.5'
+          model: iPhone 17
+          version: '26.4'
       - name: Run paired sessions
         env:
           SIMULATOR_UDID: ${{ steps.boot.outputs.udid }}
-          DEVICE_NAME: iPhone 16
-          PLATFORM_VERSION: '18.5'
+          DEVICE_NAME: iPhone 17
+          PLATFORM_VERSION: '26.4'
           PREBUILT_WDA_PATH: ${{ runner.temp }}/wda/WebDriverAgentRunner-Runner.app
         run: |
           set -eo pipefail
