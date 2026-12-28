@@ -1,0 +1,145 @@
+name: Compare Simulator WDA installation
+on:
+  push:
+    branches: [experiment/wda-simulator-ab]
+permissions:
+  contents: read
+jobs:
+  simulator:
+    runs-on: macos-15
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - name: Build baseline and proposed code with common dependencies
+        run: |
+          set -euo pipefail
+          sudo xcode-select -s /Applications/Xcode_16.4.app/Contents/Developer
+          xcodebuild -version
+          npm install --no-audit --no-fund
+          cp -R build/lib build/baseline
+          git fetch --no-tags --depth=1 https://github.com/KazuCocoa/appium-xcuitest-driver.git 7fed5fadb16a7538a22d5551ce43e5f19a571e4d
+          git checkout FETCH_HEAD -- lib/commands/wda/startup.ts lib/commands/wda/same-wda-bundle.ts
+          npm run build
+          node scripts/download-wda.mjs --platform=ios --outdir="$RUNNER_TEMP/wda" --kind=sim
+      - uses: ./.github/actions/simulator-startup
+        id: boot
+        with:
+          platform: iOS
+          model: iPhone 16
+          version: '18.5'
+      - name: Run paired sessions
+        env:
+          SIMULATOR_UDID: ${{ steps.boot.outputs.udid }}
+          DEVICE_NAME: iPhone 16
+          PLATFORM_VERSION: '18.5'
+          PREBUILT_WDA_PATH: ${{ runner.temp }}/wda/WebDriverAgentRunner-Runner.app
+        run: |
+          set -eo pipefail
+          cat > compare.mjs <<'EOF'
+          import {execFileSync} from 'node:child_process';
+          import {writeFileSync, appendFileSync,statSync,readdirSync,readFileSync,lstatSync} from 'node:fs';
+          import path from 'node:path';
+          import {XCUITestDriver as Base} from './build/baseline/driver.js';
+          import {XCUITestDriver as Proposed} from './build/lib/driver.js';
+          import {matchesWdaBundle} from './build/lib/commands/wda/same-wda-bundle.js';
+          const {SIMULATOR_UDID:udid,PREBUILT_WDA_PATH:candidate,PLATFORM_VERSION:version,DEVICE_NAME:deviceName}=process.env;
+          const id='com.facebook.WebDriverAgentRunner.xctrunner';
+          const run=(...a)=>execFileSync('xcrun',['simctl',...a],{encoding:'utf8',stdio:['ignore','pipe','pipe']}).trim();
+          const container=(kind)=>{try{return run('get_app_container',udid,id,kind)}catch{return null}};
+          const rows=[];
+          function different(a,b,rel=''){
+            const out=[];
+            const x=lstatSync(a),y=lstatSync(b);
+            if(x.mode!==y.mode)out.push([rel,'mode',x.mode,y.mode]);
+            if(x.isDirectory()&&y.isDirectory()){
+              const aa=readdirSync(a),bb=readdirSync(b);
+              for(const name of new Set([...aa,...bb])){
+                const p=path.join(rel,name);
+                if(!aa.includes(name)||!bb.includes(name))out.push([p,'absent']);
+                else out.push(...different(path.join(a,name),path.join(b,name),p));
+              }
+            }else if(x.isFile()&&y.isFile()){
+              if(!readFileSync(a).equals(readFileSync(b)))out.push([rel,'bytes']);
+            }else out.push([rel,'special']);
+            return out.slice(0,12);
+          }
+          async function one(variant,phase,{force=false,write,port=8100}={}){
+            const Driver=variant==='base'?Base:Proposed;
+            const d=new Driver({});
+            const before=container('app'),data0=container('data');
+            const row={variant,phase,force,port,preinstalled:!!before};
+            const caps={platformName:'iOS','appium:automationName':'XCUITest','appium:deviceName':deviceName,
+              'appium:platformVersion':version,'appium:udid':udid,'appium:usePreinstalledWDA':true,
+              'appium:prebuiltWDAPath':candidate,'appium:useNewWDA':force,'appium:wdaLocalPort':port,
+              'appium:bundleId':'com.apple.Preferences','appium:noReset':true,'appium:showXcodeLog':true};
+            let opened=false;
+            try{
+              const t=performance.now();
+              const [sid]=await d.createSession({alwaysMatch:caps,firstMatch:[{}]});
+              row.ms=Math.round(performance.now()-t);
+              opened=!!sid;
+              row.created=opened;
+              const after=container('app'),data=container('data');
+              row.sameAppPath=!!before&&before===after;
+              row.sameDataPath=!!data0&&data0===data;
+              row.version=d.cachedWdaStatus?.build?.version;
+              if(after){
+                const clock=performance.now();
+                row.identical=await matchesWdaBundle(candidate,after);
+                row.compareMs=+(performance.now()-clock).toFixed(2);
+                if(!row.identical)row.diff=different(candidate,after);
+              }
+              const read=async()=>(await d.proxyCommand('/appium/settings','GET')).disableSpindumps;
+              row.initial=await read();
+              if(write!==undefined){
+                await d.proxyCommand('/appium/settings','POST',{settings:{disableSpindumps:write}});
+                row.wrote=write;row.readback=await read();
+              }
+            }catch(e){row.error=String(e).slice(0,1000);console.log(e.stack)}
+            finally{
+              if(opened)try{await d.deleteSession(d.sessionId)}catch(e){row.stopError=String(e)}
+              const installed=container('app');
+              if(installed)row.identicalAfterStop=await matchesWdaBundle(candidate,installed).catch(()=>false);
+              rows.push(row);
+              console.log('WDA_RESULT '+JSON.stringify(row));
+              writeFileSync('results.json',JSON.stringify({deviceName,version,rows},null,2));
+            }
+          }
+          async function main(){
+            console.log('WDA_DEVICE',deviceName,version,process.arch,process.version,statSync(candidate).isDirectory());
+            for(const variant of ['base','pr']){
+              if(container('app'))run('uninstall',udid,id);
+              await one(variant,'fresh',{write:true});
+              await one(variant,'read',{port:8101});
+              await one(variant,'force',{force:true});
+              if(rows.every(r=>!r.created)&&rows.length===6)throw Error('No session created');
+            }
+            for(let pair=0;pair<6;pair++){
+              for(const variant of pair%2?['pr','base']:['base','pr'])await one(variant,'warm'+pair);
+            }
+            for(const variant of ['base','pr']){
+              const sample=rows.filter(r=>r.variant===variant&&r.phase.startsWith('warm')&&r.created);
+              const times=sample.map(r=>r.ms).sort((a,b)=>a-b);
+              const result={variant,times,median:(times[Math.floor((times.length-1)/2)]+times[Math.floor(times.length/2)])/2,retained:sample.filter(r=>r.sameAppPath).length,identical:sample.filter(r=>r.identical).length};
+              console.log('WDA_SUMMARY '+JSON.stringify(result));
+              if(process.env.GITHUB_STEP_SUMMARY)appendFileSync(process.env.GITHUB_STEP_SUMMARY,JSON.stringify(result)+'\n\n');
+            }
+            if(rows.some(r=>!r.created||r.error||r.stopError||r.initial==null||r.wrote!==r.readback))throw Error('Session or settings check failed');
+          }
+          main().then(()=>process.exit(0),e=>{console.error(e);process.exit(1)});
+          EOF
+          node compare.mjs 2>&1 | tee compare.log
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: simulator-results
+          path: |
+            results.json
+            compare.log
+            compare.mjs
+          if-no-files-found: ignore
