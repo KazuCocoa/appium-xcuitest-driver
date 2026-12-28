@@ -6,7 +6,7 @@ permissions:
   contents: read
 jobs:
   simulator:
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v6
@@ -18,7 +18,7 @@ jobs:
       - name: Build baseline and proposed code with common dependencies
         run: |
           set -euo pipefail
-          sudo xcode-select -s /Applications/Xcode_16.4.app/Contents/Developer
+          sudo xcode-select -s /Applications/Xcode_26.4.1.app/Contents/Developer
           xcodebuild -version
           npm install --no-audit --no-fund
           cp -R build/lib build/baseline
@@ -30,19 +30,19 @@ jobs:
         id: boot
         with:
           platform: iOS
-          model: iPhone 16
-          version: '18.5'
+          model: iPhone 17
+          version: '26.4'
       - name: Run paired sessions
         env:
           SIMULATOR_UDID: ${{ steps.boot.outputs.udid }}
-          DEVICE_NAME: iPhone 16
-          PLATFORM_VERSION: '18.5'
+          DEVICE_NAME: iPhone 17
+          PLATFORM_VERSION: '26.4'
           PREBUILT_WDA_PATH: ${{ runner.temp }}/wda/WebDriverAgentRunner-Runner.app
         run: |
           set -eo pipefail
           cat > compare.mjs <<'EOF'
           import {execFileSync} from 'node:child_process';
-          import {writeFileSync, appendFileSync,statSync,readdirSync,readFileSync,lstatSync} from 'node:fs';
+          import {writeFileSync, appendFileSync,existsSync,statSync,readdirSync,readFileSync,lstatSync} from 'node:fs';
           import path from 'node:path';
           import {XCUITestDriver as Base} from './build/baseline/driver.js';
           import {XCUITestDriver as Proposed} from './build/lib/driver.js';
@@ -87,6 +87,11 @@ jobs:
               const after=container('app'),data=container('data');
               row.sameAppPath=!!before&&before===after;
               row.sameDataPath=!!data0&&data0===data;
+              if(data){
+                const marker=path.join(data,'Library','wda-ab-check.txt');
+                row.marker=existsSync(marker);
+                if(write===true)writeFileSync(marker,'simulator data check');
+              }
               row.version=d.cachedWdaStatus?.build?.version;
               if(after){
                 const clock=performance.now();
